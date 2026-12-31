@@ -1,0 +1,5 @@
+{
+  "name": "Tri-Control Hub",
+  "description": "Interactive browser simulation of the 3-in-1 Smart RC Car, Joystick Controller, 16x2 LCD, Ultrasonic Distance Reader, Dino Game, and Serial Bridge.",
+  "requestFramePermissions": []
+}
