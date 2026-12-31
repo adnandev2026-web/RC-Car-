@@ -1,7 +1,7 @@
 /*
  * ============================================================================
- * TRI-CONTROL HUB - 3-in-1 Smart RC Car
- * File: code/car_receiver.ino
+ * SMART RC CAR RECEIVER (Bluetooth Controlled)
+ * File: car_receiver/car_receiver.ino
  * Board: NodeMCU ESP8266 (ESP-12E)
  *
  * CAR HARDWARE:
@@ -11,9 +11,9 @@
  * - 1 Caster Wheel in BACK (Support)
  * - 7.4V Lithium Battery (2x 18650) -> L298N 12V Input
  * - HC-05 Bluetooth Slave Module
- * - NO Speaker / NO Buzzer in Car (Car is completely silent)
+ * - NO Horn / NO Buzzer
  *
- * EXACT PIN MAP (DO NOT CHANGE):
+ * EXACT PIN MAP:
  * - D2 (GPIO4)  -> Headlight (+) via 220 Ohm resistor, LED to GND
  * - D3 (GPIO0)  -> Backlight (+) via 220 Ohm resistor, LED to GND
  * - D5 (GPIO14) -> L298N IN1 (Left Motor Forward PWM)
@@ -28,6 +28,21 @@
  * - VIN         -> L298N 5V Output
  * - GND         -> Common Ground Bus
  *
+ * COMMAND MAP (single-character, case-insensitive):
+ * - U -> Forward
+ * - D -> Backward
+ * - L -> Left
+ * - R -> Right
+ * - S -> Stop
+ * - T -> Forward + Left
+ * - F -> Forward (Up) + Right
+ * - H -> Backward (Down) + Left
+ * - G -> Backward (Down) + Right
+ * - 1 -> Headlight ON
+ * - 2 -> Headlight OFF
+ * - 3 -> Backlight ON
+ * - 4 -> Backlight OFF
+ *
  * NOTE: Unplug HC-05 RX/TX from NodeMCU RX/TX while uploading this sketch!
  * ============================================================================
  */
@@ -36,7 +51,6 @@
 #define PIN_LED_GREEN  D0  // GPIO16 - Bluetooth Connected LED
 #define PIN_LED_RED    D1  // GPIO5  - Bluetooth Disconnected LED
 #define PIN_HEADLIGHT  D2  // GPIO4  - Front Headlight LED
-#define PIN_BUZZER     D4  // Car Horn Buzzer
 #define PIN_BACKLIGHT  D3  // GPIO0  - Rear Backlight LED
 
 #define PIN_IN1        D5  // GPIO14 - Left Motor Forward (PWM)
@@ -55,21 +69,6 @@ const int SPEED_OFF  = 0;
 bool headlightOn = false;
 bool backlightOn = false;
 
-// Non-blocking Horn Headlight Blink State (NO sound in Car)
-bool hornBlinkActive = false;
-int hornBlinkStep = 0;
-unsigned long hornBlinkTimer = 0;
-
-// Bluetooth Telemetry & Heartbeat State
-bool lastBtConnected = false;
-unsigned long lastHeartbeatMs = 0;
-const unsigned long HEARTBEAT_INTERVAL_MS = 1500;
-
-// Serial Command Buffer
-String cmdBuffer = "";
-unsigned long lastSerialCharMs = 0;
-const unsigned long CMD_FLUSH_TIMEOUT_MS = 35;
-
 void setup() {
   // Hardware Serial for HC-05 Bluetooth Module (9600 baud default)
   Serial.begin(9600);
@@ -81,7 +80,6 @@ void setup() {
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_HEADLIGHT, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_BACKLIGHT, OUTPUT);
 
   // Configure Motor Driver Pins
@@ -92,17 +90,11 @@ void setup() {
 
   // Initialize safe startup states
   stopMotors();
-  digitalWrite(PIN_HEADLIGHT, LOW);
-  digitalWrite(PIN_BUZZER, LOW);
-  digitalWrite(PIN_BACKLIGHT, LOW);
+  setHeadlight(false);
+  setBacklight(false);
 
   // Read initial HC-05 STATE on A0
   updateBluetoothStatusLED();
-
-  // Send 'C' on startup to confirm Car is ready / connected to Joystick
-  delay(200);
-  Serial.println("C");
-  lastHeartbeatMs = millis();
 }
 
 void loop() {
@@ -111,16 +103,6 @@ void loop() {
 
   // 2. Read incoming Bluetooth commands on Hardware Serial RX
   readBluetoothCommands();
-
-  // 3. Handle non-blocking Headlight double-blink for Horn ('O')
-  handleHornHeadlightBlink();
-
-  // 4. Send periodic 'C' heartbeat while HC-05 STATE is HIGH so Joystick
-  //    knows link is alive (prevents false 3-second disconnect alarm)
-  if (lastBtConnected && (millis() - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS)) {
-    Serial.println("C");
-    lastHeartbeatMs = millis();
-  }
 }
 
 /*
@@ -140,76 +122,77 @@ void updateBluetoothStatusLED() {
     digitalWrite(PIN_LED_GREEN, LOW);
     digitalWrite(PIN_LED_RED, HIGH);
   }
-
-  // On transition from Disconnected -> Connected, send 'C' to trigger Joystick Happy Melody
-  if (isConnected && !lastBtConnected) {
-    Serial.println("C");
-    lastHeartbeatMs = millis();
-  }
-  lastBtConnected = isConnected;
 }
 
 /*
- * Reads Serial commands from HC-05.
- * Supports newline-delimited commands ("FL\n", "F\n", "S\n", etc.)
- * as well as raw single/two-character bursts with a short flush timeout.
+ * Reads single-character Serial commands from HC-05 immediately
+ * (works with or without newline terminators).
  */
 void readBluetoothCommands() {
   while (Serial.available() > 0) {
     char ch = (char)Serial.read();
-    lastSerialCharMs = millis();
 
-    if (ch == '\n' || ch == '\r') {
-      if (cmdBuffer.length() > 0) {
-        processCommand(cmdBuffer);
-        cmdBuffer = "";
-      }
-    } else if (ch >= ' ' && ch <= '~') {
-      cmdBuffer += ch;
-      // Guard against runaway buffer
-      if (cmdBuffer.length() > 24) {
-        cmdBuffer = "";
-      }
+    // Ignore whitespace and line endings
+    if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') {
+      continue;
     }
-  }
 
-  // If a sender (e.g. phone app without newline) sent 1-2 chars without '\n', flush after 35ms
-  if (cmdBuffer.length() > 0 && (millis() - lastSerialCharMs >= CMD_FLUSH_TIMEOUT_MS)) {
-    processCommand(cmdBuffer);
-    cmdBuffer = "";
+    // Convert lowercase letters to uppercase
+    if (ch >= 'a' && ch <= 'z') {
+      ch = ch - ('a' - 'A');
+    }
+
+    processCommand(ch);
   }
 }
 
-void processCommand(String cmd) {
-  cmd.trim();
-  cmd.toUpperCase();
-  if (cmd.length() == 0) return;
+void processCommand(char cmd) {
+  switch (cmd) {
+    // 8-Direction Front-Wheel Differential Drive + Stop
+    case 'U':
+      moveForward();
+      break;
+    case 'D':
+      moveBackward();
+      break;
+    case 'L':
+      turnLeft();
+      break;
+    case 'R':
+      turnRight();
+      break;
+    case 'S':
+      stopMotors();
+      break;
+    case 'T':
+      moveForwardLeft();
+      break;
+    case 'F':
+      moveForwardRight();
+      break;
+    case 'H':
+      moveBackwardLeft();
+      break;
+    case 'G':
+      moveBackwardRight();
+      break;
 
-  // 8-Direction Front-Wheel Differential Drive + Stop
-  if (cmd == "F") {
-    moveForward();
-  } else if (cmd == "B") {
-    moveBackward();
-  } else if (cmd == "L") {
-    turnLeft();
-  } else if (cmd == "R") {
-    turnRight();
-  } else if (cmd == "FL") {
-    moveForwardLeft();
-  } else if (cmd == "FR") {
-    moveForwardRight();
-  } else if (cmd == "BL") {
-    moveBackwardLeft();
-  } else if (cmd == "BR") {
-    moveBackwardRight();
-  } else if (cmd == "S") {
-    stopMotors();
-  } else if (cmd == "H") {
-    toggleHeadlight();
-  } else if (cmd == "T") {
-    toggleBacklight();
-  } else if (cmd == "O") {
-    triggerHornBlink();
+    // Explicit Lighting Controls
+    case '1':
+      setHeadlight(true);
+      break;
+    case '2':
+      setHeadlight(false);
+      break;
+    case '3':
+      setBacklight(true);
+      break;
+    case '4':
+      setBacklight(false);
+      break;
+
+    default:
+      break;
   }
 }
 
@@ -226,101 +209,61 @@ void setMotors(int in1, int in2, int in3, int in4) {
   analogWrite(PIN_IN4, in4);
 }
 
-// Forward: D5 HIGH + D7 HIGH, D6 LOW, D8 LOW
+// Forward ('U'): D5 HIGH + D7 HIGH, D6 LOW, D8 LOW
 void moveForward() {
   setMotors(SPEED_FULL, SPEED_OFF, SPEED_FULL, SPEED_OFF);
 }
 
-// Backward: D6 HIGH + D8 HIGH, D5 LOW, D7 LOW
+// Backward ('D'): D6 HIGH + D8 HIGH, D5 LOW, D7 LOW
 void moveBackward() {
   setMotors(SPEED_OFF, SPEED_FULL, SPEED_OFF, SPEED_FULL);
 }
 
-// Left (Pivot): D7 HIGH + D5 LOW, D6 LOW, D8 LOW
+// Left Pivot ('L'): D7 HIGH + D5 LOW, D6 LOW, D8 LOW
 void turnLeft() {
   setMotors(SPEED_OFF, SPEED_OFF, SPEED_FULL, SPEED_OFF);
 }
 
-// Right (Pivot): D5 HIGH + D7 LOW, D6 LOW, D8 LOW
+// Right Pivot ('R'): D5 HIGH + D7 LOW, D6 LOW, D8 LOW
 void turnRight() {
   setMotors(SPEED_FULL, SPEED_OFF, SPEED_OFF, SPEED_OFF);
 }
 
-// Forward-Left: D7 Full Speed + D5 Half Speed
+// Forward-Left ('T'): D7 Full Speed + D5 Half Speed
 void moveForwardLeft() {
   setMotors(SPEED_HALF, SPEED_OFF, SPEED_FULL, SPEED_OFF);
 }
 
-// Forward-Right: D5 Full Speed + D7 Half Speed
+// Forward-Right ('F'): D5 Full Speed + D7 Half Speed
 void moveForwardRight() {
   setMotors(SPEED_FULL, SPEED_OFF, SPEED_HALF, SPEED_OFF);
 }
 
-// Backward-Left: D8 Full Speed + D6 Half Speed
+// Backward-Left ('H'): D8 Full Speed + D6 Half Speed
 void moveBackwardLeft() {
   setMotors(SPEED_OFF, SPEED_HALF, SPEED_OFF, SPEED_FULL);
 }
 
-// Backward-Right: D6 Full Speed + D8 Half Speed
+// Backward-Right ('G'): D6 Full Speed + D8 Half Speed
 void moveBackwardRight() {
   setMotors(SPEED_OFF, SPEED_FULL, SPEED_OFF, SPEED_HALF);
 }
 
-// Stop: D5 LOW, D6 LOW, D7 LOW, D8 LOW
+// Stop ('S'): D5 LOW, D6 LOW, D7 LOW, D8 LOW
 void stopMotors() {
   setMotors(SPEED_OFF, SPEED_OFF, SPEED_OFF, SPEED_OFF);
 }
 
 // ============================================================================
-// LIGHTING & HORN VISUAL FEEDBACK (NO SOUND IN CAR)
+// LIGHTING CONTROL (NO HORN / NO BUZZER)
 // ============================================================================
 
-void toggleHeadlight() {
-  headlightOn = !headlightOn;
-  if (!hornBlinkActive) {
-    digitalWrite(PIN_HEADLIGHT, headlightOn ? HIGH : LOW);
-  }
+void setHeadlight(bool on) {
+  headlightOn = on;
+  digitalWrite(PIN_HEADLIGHT, headlightOn ? HIGH : LOW);
 }
 
-void toggleBacklight() {
-  backlightOn = !backlightOn;
+void setBacklight(bool on) {
+  backlightOn = on;
   digitalWrite(PIN_BACKLIGHT, backlightOn ? HIGH : LOW);
-}
-
-/*
- * When 'O' (Horn) is received, blink Headlight + Buzzer together.
- * Car has Buzzer on D4 now.
- */
-void triggerHornBlink() {
-  hornBlinkActive = true;
-  hornBlinkStep = 0;
-  hornBlinkTimer = millis();
-  digitalWrite(PIN_HEADLIGHT, HIGH);
-  digitalWrite(PIN_BUZZER, HIGH); // Buzzer ON
-}
-
-void handleHornHeadlightBlink() {
-  if (!hornBlinkActive) return;
-
-  unsigned long now = millis();
-  if (now - hornBlinkTimer >= 120) {
-    hornBlinkTimer = now;
-    hornBlinkStep++;
-
-    // Even step = ON, Odd step = OFF - Headlight + Buzzer together
-    if (hornBlinkStep % 2 == 0) {
-      digitalWrite(PIN_HEADLIGHT, HIGH);
-      digitalWrite(PIN_BUZZER, HIGH);
-    } else {
-      digitalWrite(PIN_HEADLIGHT, LOW);
-      digitalWrite(PIN_BUZZER, LOW);
-    }
-
-    // After 4 steps (2 blinks), stop and restore headlight state
-    if (hornBlinkStep >= 4) {
-      hornBlinkActive = false;
-      digitalWrite(PIN_BUZZER, LOW); // IMPORTANT: Buzzer OFF aakkanam
-      digitalWrite(PIN_HEADLIGHT, headlightOn ? HIGH : LOW);
-    }
-  }
 }
